@@ -45,6 +45,19 @@ class Smoother:
         return h, v
 
 
+class FrameClock:
+    """Milliseconds since start, strictly increasing as VIDEO mode requires."""
+
+    def __init__(self):
+        self.start = time.monotonic()
+        self.last_ms = -1
+
+    def now(self) -> tuple[float, int]:
+        t = time.monotonic() - self.start
+        self.last_ms = max(int(t * 1000), self.last_ms + 1)
+        return t, self.last_ms
+
+
 def process(landmarker, frame_bgr, timestamp_ms: int | None):
     """Landmarks (pixels) and gaze for one frame, or (None, None) without a face."""
     rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
@@ -115,7 +128,7 @@ def run_calibration(camera: int, screen: tuple[int, int], out: str,
     medians: list[tuple[float, float]] = []
     win = "calibration (look at the dot, q to abort)"
     screen_window(win, screen)
-    start = time.monotonic()
+    clock = FrameClock()
     try:
         with create_landmarker(video=True) as landmarker:
             for x, y in targets:
@@ -126,8 +139,8 @@ def run_calibration(camera: int, screen: tuple[int, int], out: str,
                     if not ok:
                         print("error: camera stopped")
                         return 1
-                    t = time.monotonic() - start
-                    points, gaze = process(landmarker, frame, int(t * 1000))
+                    _, ts = clock.now()
+                    points, gaze = process(landmarker, frame, ts)
                     recording = time.monotonic() - shown >= settle_s
                     if recording and gaze and not is_blinking(points, blink_threshold):
                         samples.append((gaze.horizontal, gaze.vertical))
@@ -168,7 +181,7 @@ def run_camera(camera: int, log_path: str | None, filter_kind: str = "none",
 
     smoother = Smoother(filter_kind)
     last_t = 0.0
-    start = time.monotonic()
+    clock = FrameClock()
     smooth = None
     try:
         with create_landmarker(video=True) as landmarker:
@@ -176,8 +189,8 @@ def run_camera(camera: int, log_path: str | None, filter_kind: str = "none",
                 ok, frame = cap.read()
                 if not ok:
                     break
-                t = time.monotonic() - start
-                points, gaze = process(landmarker, frame, int(t * 1000))
+                t, ts = clock.now()
+                points, gaze = process(landmarker, frame, ts)
                 blink = False
                 if gaze:
                     blink = is_blinking(points, blink_threshold)
