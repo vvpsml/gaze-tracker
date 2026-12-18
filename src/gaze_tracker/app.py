@@ -204,6 +204,17 @@ def run_camera(camera: int, log_path: str | None, filter_kind: str = "none",
     return 0
 
 
+def screen_size(text: str) -> tuple[int, int]:
+    """Parse WIDTHxHEIGHT, e.g. 1920x1080."""
+    try:
+        w, h = (int(n) for n in text.lower().split("x"))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected WIDTHxHEIGHT, e.g. 1920x1080, got {text!r}")
+    if w <= 0 or h <= 0:
+        raise argparse.ArgumentTypeError(f"screen size must be positive, got {text!r}")
+    return w, h
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Webcam eye tracking with gaze logging.")
     p.add_argument("--camera", type=int, default=0, help="camera index")
@@ -213,13 +224,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--blink-threshold", type=float, default=DEFAULT_THRESHOLD, help="eye aspect ratio below which a frame counts as a blink")
     p.add_argument("--calibrate", metavar="JSON", help="run the 9-point calibration and save it here")
     p.add_argument("--calibration", metavar="JSON", help="load a calibration and show the gaze point on screen")
-    p.add_argument("--screen", default="1920x1080", help="screen size WIDTHxHEIGHT for calibration")
+    p.add_argument("--screen", type=screen_size, default="1920x1080", help="screen size WIDTHxHEIGHT for calibration")
     a = p.parse_args(argv)
     if a.image:
         return run_image(a.image)
-    screen = tuple(int(n) for n in a.screen.lower().split("x"))
     if a.calibrate:
-        return run_calibration(a.camera, screen, a.calibrate, blink_threshold=a.blink_threshold)
+        return run_calibration(a.camera, a.screen, a.calibrate, blink_threshold=a.blink_threshold)
     cal = Calibration.load(a.calibration) if a.calibration else None
     return run_camera(a.camera, a.log, a.filter, a.blink_threshold, cal)
 
