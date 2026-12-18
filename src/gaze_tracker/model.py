@@ -18,7 +18,9 @@ def ensure_model(path: Path = DEFAULT_MODEL) -> Path:
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         print(f"downloading model to {path} ...")
-        urllib.request.urlretrieve(MODEL_URL, path)
+        partial = path.with_name(path.name + ".part")
+        urllib.request.urlretrieve(MODEL_URL, partial)
+        partial.replace(path)  # only a complete download gets the real name
     return path
 
 
