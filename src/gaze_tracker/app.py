@@ -4,6 +4,8 @@
     gaze-tracker --log logs/run.csv   # also record a CSV log
     gaze-tracker --image face.jpg     # single photo, prints the ratios
     gaze-tracker --filter kalman      # smooth the gaze signal live
+    gaze-tracker --calibrate cal.json --screen 1920x1080   # 9-point calibration
+    gaze-tracker --calibration cal.json --screen 1920x1080 # show gaze on screen
 """
 
 import argparse
@@ -13,7 +15,9 @@ from pathlib import Path
 
 import cv2
 import mediapipe as mp
+import numpy as np
 
+from .calibration import Calibration, fit, grid_targets
 from .blink import DEFAULT_THRESHOLD, is_blinking
 from .filters import Kalman1D, MovingAverage
 from .gaze import LEFT_EYE, RIGHT_EYE, GazeSample, gaze_from_points
@@ -93,8 +97,63 @@ def run_image(path: str) -> int:
     return 0
 
 
+def screen_window(name: str, size: tuple[int, int]) -> None:
+    cv2.namedWindow(name, cv2.WINDOW_NORMAL)
+    cv2.setWindowProperty(name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+    cv2.resizeWindow(name, *size)
+
+
+def run_calibration(camera: int, screen: tuple[int, int], out: str,
+                    settle_s: float = 1.0, record_s: float = 1.5,
+                    blink_threshold: float = DEFAULT_THRESHOLD) -> int:
+    """Show 9 dots one after another; look at each until it moves."""
+    cap = cv2.VideoCapture(camera)
+    if not cap.isOpened():
+        print(f"error: cannot open camera {camera}")
+        return 1
+    targets = grid_targets(*screen)
+    medians: list[tuple[float, float]] = []
+    win = "calibration (look at the dot, q to abort)"
+    screen_window(win, screen)
+    start = time.monotonic()
+    try:
+        with create_landmarker(video=True) as landmarker:
+            for x, y in targets:
+                shown = time.monotonic()
+                samples = []
+                while time.monotonic() - shown < settle_s + record_s:
+                    ok, frame = cap.read()
+                    if not ok:
+                        print("error: camera stopped")
+                        return 1
+                    t = time.monotonic() - start
+                    points, gaze = process(landmarker, frame, int(t * 1000))
+                    recording = time.monotonic() - shown >= settle_s
+                    if recording and gaze and not is_blinking(points, blink_threshold):
+                        samples.append((gaze.horizontal, gaze.vertical))
+                    canvas = np.zeros((screen[1], screen[0], 3), np.uint8)
+                    color = (0, 0, 255) if recording else (255, 255, 255)
+                    cv2.circle(canvas, (x, y), 14, color, -1)
+                    cv2.imshow(win, canvas)
+                    if cv2.waitKey(1) & 0xFF == ord("q"):
+                        print("calibration aborted")
+                        return 1
+                if len(samples) < 5:
+                    print(f"error: too few valid samples at point {(x, y)}; is your face visible?")
+                    return 1
+                medians.append(tuple(np.median(np.array(samples), axis=0)))
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
+
+    cal = fit(medians, targets, screen)
+    cal.save(out)
+    print(f"calibration saved to {out}; RMS error on the 9 points: {cal.rms_error_px:.0f} px")
+    return 0
+
+
 def run_camera(camera: int, log_path: str | None, filter_kind: str = "none",
-               blink_threshold: float = DEFAULT_THRESHOLD) -> int:
+               blink_threshold: float = DEFAULT_THRESHOLD, calibration: Calibration | None = None) -> int:
     cap = cv2.VideoCapture(camera)
     if not cap.isOpened():
         print(f"error: cannot open camera {camera}")
@@ -129,6 +188,12 @@ def run_camera(camera: int, log_path: str | None, filter_kind: str = "none",
                         writer.writerow(row(t, gaze, smooth, blink))
                 draw(frame, points, gaze, smooth, blink)
                 cv2.imshow("gaze-tracker (q to quit)", frame)
+                if calibration and smooth:
+                    w, h = calibration.screen
+                    x, y = calibration.to_screen(*smooth)
+                    canvas = np.zeros((h, w, 3), np.uint8)
+                    cv2.circle(canvas, (int(np.clip(x, 0, w - 1)), int(np.clip(y, 0, h - 1))), 20, (0, 255, 0), 3)
+                    cv2.imshow("gaze on screen", canvas)
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
     finally:
@@ -146,10 +211,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--image", help="analyze a single photo instead of the webcam")
     p.add_argument("--filter", choices=["none", "ma", "kalman"], default="kalman", help="smoothing filter")
     p.add_argument("--blink-threshold", type=float, default=DEFAULT_THRESHOLD, help="eye aspect ratio below which a frame counts as a blink")
+    p.add_argument("--calibrate", metavar="JSON", help="run the 9-point calibration and save it here")
+    p.add_argument("--calibration", metavar="JSON", help="load a calibration and show the gaze point on screen")
+    p.add_argument("--screen", default="1920x1080", help="screen size WIDTHxHEIGHT for calibration")
     a = p.parse_args(argv)
     if a.image:
         return run_image(a.image)
-    return run_camera(a.camera, a.log, a.filter, a.blink_threshold)
+    screen = tuple(int(n) for n in a.screen.lower().split("x"))
+    if a.calibrate:
+        return run_calibration(a.camera, screen, a.calibrate, blink_threshold=a.blink_threshold)
+    cal = Calibration.load(a.calibration) if a.calibration else None
+    return run_camera(a.camera, a.log, a.filter, a.blink_threshold, cal)
 
 
 if __name__ == "__main__":
