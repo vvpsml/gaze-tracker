@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from gaze_tracker.blink import eye_aspect_ratio, is_blinking
 from gaze_tracker.gaze import LEFT_EYE, RIGHT_EYE
@@ -14,7 +15,7 @@ def face(eye_height: float) -> np.ndarray:
 
 
 def test_open_eye():
-    assert eye_aspect_ratio(face(12), RIGHT_EYE) == 0.3
+    assert eye_aspect_ratio(face(12), RIGHT_EYE) == pytest.approx(0.3)
     assert not is_blinking(face(12))
 
 
