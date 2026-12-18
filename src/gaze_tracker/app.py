@@ -3,6 +3,7 @@
     gaze-tracker                      # webcam 0, live view, press q to quit
     gaze-tracker --log logs/run.csv   # also record a CSV log
     gaze-tracker --image face.jpg     # single photo, prints the ratios
+    gaze-tracker --filter kalman      # smooth the gaze signal live
 """
 
 import argparse
@@ -13,10 +14,31 @@ from pathlib import Path
 import cv2
 import mediapipe as mp
 
+from .blink import DEFAULT_THRESHOLD, is_blinking
+from .filters import Kalman1D, MovingAverage
 from .gaze import LEFT_EYE, RIGHT_EYE, GazeSample, gaze_from_points
 from .model import create_landmarker, landmarks_to_pixels
 
-CSV_HEADER = ["timestamp_s", "right_h", "right_v", "left_h", "left_v", "gaze_h", "gaze_v"]
+CSV_HEADER = ["timestamp_s", "right_h", "right_v", "left_h", "left_v", "gaze_h", "gaze_v",
+              "smooth_h", "smooth_v", "blink"]
+
+
+class Smoother:
+    """Applies the chosen filter to both gaze coordinates."""
+
+    def __init__(self, kind: str):
+        self.kind = kind
+        if kind == "kalman":
+            self.h, self.v = Kalman1D(), Kalman1D()
+        elif kind == "ma":
+            self.h, self.v = MovingAverage(5), MovingAverage(5)
+
+    def update(self, h: float, v: float, dt: float) -> tuple[float, float]:
+        if self.kind == "kalman":
+            return self.h.update(h, dt), self.v.update(v, dt)
+        if self.kind == "ma":
+            return self.h.update(h), self.v.update(v)
+        return h, v
 
 
 def process(landmarker, frame_bgr, timestamp_ms: int | None):
@@ -34,22 +56,25 @@ def process(landmarker, frame_bgr, timestamp_ms: int | None):
     return points, gaze_from_points(points)
 
 
-def draw(frame, points, gaze: GazeSample | None) -> None:
+def draw(frame, points, gaze: GazeSample | None, smooth=None, blink=False) -> None:
     if points is None:
         cv2.putText(frame, "no face", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
         return
+    if blink:
+        cv2.putText(frame, "blink", (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 165, 255), 2)
     for eye in (RIGHT_EYE, LEFT_EYE):
         for i in eye[:4]:
             cv2.circle(frame, tuple(points[i].astype(int)), 2, (0, 255, 0), -1)
         cv2.circle(frame, tuple(points[eye[4]].astype(int)), 3, (0, 0, 255), -1)
-    text = f"h={gaze.horizontal:.2f}  v={gaze.vertical:.2f}"
+    h, v = smooth if smooth else (gaze.horizontal, gaze.vertical)
+    text = f"h={h:.2f}  v={v:.2f}"
     cv2.putText(frame, text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 0), 2)
 
 
-def row(t: float, g: GazeSample) -> list[str]:
+def row(t: float, g: GazeSample, smooth: tuple[float, float], blink: bool) -> list[str]:
     values = [t, g.right.horizontal, g.right.vertical, g.left.horizontal, g.left.vertical,
-              g.horizontal, g.vertical]
-    return [f"{v:.4f}" for v in values]
+              g.horizontal, g.vertical, smooth[0], smooth[1]]
+    return [f"{v:.4f}" for v in values] + [str(int(blink))]
 
 
 def run_image(path: str) -> int:
@@ -68,7 +93,8 @@ def run_image(path: str) -> int:
     return 0
 
 
-def run_camera(camera: int, log_path: str | None) -> int:
+def run_camera(camera: int, log_path: str | None, filter_kind: str = "none",
+               blink_threshold: float = DEFAULT_THRESHOLD) -> int:
     cap = cv2.VideoCapture(camera)
     if not cap.isOpened():
         print(f"error: cannot open camera {camera}")
@@ -81,7 +107,10 @@ def run_camera(camera: int, log_path: str | None) -> int:
         writer = csv.writer(log_file)
         writer.writerow(CSV_HEADER)
 
+    smoother = Smoother(filter_kind)
+    last_t = 0.0
     start = time.monotonic()
+    smooth = None
     try:
         with create_landmarker(video=True) as landmarker:
             while True:
@@ -90,9 +119,15 @@ def run_camera(camera: int, log_path: str | None) -> int:
                     break
                 t = time.monotonic() - start
                 points, gaze = process(landmarker, frame, int(t * 1000))
-                if writer and gaze:
-                    writer.writerow(row(t, gaze))
-                draw(frame, points, gaze)
+                blink = False
+                if gaze:
+                    blink = is_blinking(points, blink_threshold)
+                    if not blink:  # iris positions are unreliable with the eye closed
+                        smooth = smoother.update(gaze.horizontal, gaze.vertical, max(t - last_t, 1e-3))
+                        last_t = t
+                    if writer and smooth:
+                        writer.writerow(row(t, gaze, smooth, blink))
+                draw(frame, points, gaze, smooth, blink)
                 cv2.imshow("gaze-tracker (q to quit)", frame)
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
@@ -109,8 +144,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--camera", type=int, default=0, help="camera index")
     p.add_argument("--log", help="write gaze samples to this CSV")
     p.add_argument("--image", help="analyze a single photo instead of the webcam")
+    p.add_argument("--filter", choices=["none", "ma", "kalman"], default="kalman", help="smoothing filter")
+    p.add_argument("--blink-threshold", type=float, default=DEFAULT_THRESHOLD, help="eye aspect ratio below which a frame counts as a blink")
     a = p.parse_args(argv)
-    return run_image(a.image) if a.image else run_camera(a.camera, a.log)
+    if a.image:
+        return run_image(a.image)
+    return run_camera(a.camera, a.log, a.filter, a.blink_threshold)
 
 
 if __name__ == "__main__":
